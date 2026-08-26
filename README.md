@@ -21,7 +21,7 @@ A lightweight Windows desktop GUI for managing WSLC images and containers.
 - 按容器名称和镜像名称筛选
 - 通过可视化表单配置并创建容器
 - 启动、停止或删除容器
-- 在应用内进入运行中容器的交互式 Shell
+- 从应用打开运行中容器的交互式 Shell
 - 右键复制容器名称或容器 ID
 - 显示容器状态、端口映射和完整 ID
 
@@ -119,10 +119,8 @@ Windows Release 构建会从 `assets/logo.svg` 自动生成多尺寸图标并嵌
 ## 技术栈
 
 - [Rust](https://www.rust-lang.org/)
-- [eframe/egui](https://github.com/emilk/egui)
-- [egui_extras](https://docs.rs/egui_extras/)
-- [portable-pty](https://docs.rs/portable-pty/)
-- [vt100](https://docs.rs/vt100/)
+- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
+- [GPUI Component](https://github.com/longbridge/gpui-component)
 - [Serde](https://serde.rs/)
 
 ## 注意事项
@@ -130,7 +128,7 @@ Windows Release 构建会从 `assets/logo.svg` 自动生成多尺寸图标并嵌
 - DevDock 当前仅支持 Windows。
 - 删除容器时会使用 `wslc remove --force`，运行中的容器也会被强制删除。
 - 删除镜像或容器前，请确认其中没有需要保留的数据。
-- 内嵌 Shell 默认执行 `/bin/sh`，不包含 Shell 的精简容器镜像无法使用该功能。
+- Shell 默认在独立终端中执行 `/bin/sh`，不包含 Shell 的精简容器镜像无法使用该功能。
 - DevDock 不包含 WSLC 本身，WSLC 的安装和运行受 Microsoft WSL 要求约束。
 
 ## License
