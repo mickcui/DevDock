@@ -10,7 +10,7 @@ A lightweight Windows desktop GUI for managing WSLC images and containers.
 
 - 查看本地 WSLC 镜像
 - 按镜像名称和镜像 ID 筛选
-- 在应用内拉取镜像并查看实时命令输出
+- 在应用内拉取镜像；底部状态栏只用一行提示操作进度、成功或失败原因，不显示完整命令或逐层日志
 - 多选并批量删除镜像
 - 右键复制镜像名称或镜像 ID
 - 显示标签、大小和创建时间
@@ -19,20 +19,17 @@ A lightweight Windows desktop GUI for managing WSLC images and containers.
 
 - 查看运行中和已停止的容器
 - 按容器名称和镜像名称筛选
-- 通过可视化表单配置并创建容器
-- 启动、停止或删除容器
-- 从应用打开运行中容器的交互式 Shell
-- 右键复制容器名称或容器 ID
-- 显示容器状态、端口映射和完整 ID
+- 从本地镜像创建容器并在后台启动，可选填容器名称和端口映射（如 `8080:80`）
+- 使用首列复选框多选，或用表头复选框全选当前筛选结果；点击行可单选
+- 单选时可启动或停止容器；删除前会提示选中数量，确认后强制删除全部已选容器（含筛选隐藏项）
+- 列表纵向滚动条固定在右侧，横向滚动条固定在底部，内容超出对应方向时显示
+- 在独立终端打开运行中容器的 `/bin/sh`
+- 查看容器状态、端口映射和缩略 ID；右键可复制容器名称或完整 ID
 
-### 在线更新
+### 设置
 
-- 启动时在后台检查 GitHub Releases
-- 可在左侧菜单手动检查更新
-- 显示新版本号和 Release 更新说明
-- 自动下载 Windows x64 更新包
-- 安装前校验发布包 SHA256
-- 更新成功后自动替换程序并重启
+- 切换浅色或深色主题
+- 重新检测本机 WSLC，在侧栏查看检测到的版本
 
 ## 系统要求
 
@@ -40,28 +37,13 @@ A lightweight Windows desktop GUI for managing WSLC images and containers.
 - 支持 WSL 2 的系统环境
 - [WSLC](https://github.com/microsoft/WSL) 容器命令行工具
 
-DevDock 启动时会执行 `wslc --version`。如果未检测到 WSLC，程序会显示安装窗口，并通过以下官方工具安装或更新 WSL：
+DevDock 启动时优先使用 `%ProgramFiles%\WSL\wslc.exe`；如果该文件不存在，则按命令名 `wslc` 查找。程序通过 `--version` 检测 WSLC。若状态栏提示未检测到 WSLC，请手动安装或更新到包含 `wslc.exe` 的 WSL 版本，然后在「设置」中点击「重新检测 WSLC」，回到镜像或容器列表点击「刷新」。DevDock 不会代为安装 WSL。
 
-```powershell
-winget install --id Microsoft.WSL --exact
-wsl --update --pre-release
-```
+## 安装与更新
 
-部分系统可能需要管理员权限或重启 Windows。
+从 [GitHub Releases](https://github.com/mickcui/DevDock/releases) 下载 `DevDock-<版本>-windows-x64.zip`，解压后运行 `DevDock.exe`。如需校验下载文件，可将 ZIP 的 SHA256 与同一 Release 提供的 `.sha256` 文件比对。
 
-## 安装
-
-从 [GitHub Releases](https://github.com/mickcui/DevDock/releases) 下载最新的 Windows x64 发布包，解压后运行：
-
-```text
-DevDock.exe
-```
-
-程序使用的 Logo、中文字体加载逻辑和其他必要资源均已包含在可执行文件中。
-
-`v0.2.0` 新增镜像拉取、容器创建、端口映射展示和容器内嵌交互式 Shell，并改进镜像与容器管理界面。
-
-`v0.1.1` 是首个包含在线更新功能的版本，需要手动下载安装一次。从该版本开始，后续版本可在 DevDock 内完成更新。
+当前版本不支持应用内更新。升级时，请先退出 DevDock，再用新版发布包中的 `DevDock.exe` 替换旧文件。
 
 ## 数据来源
 

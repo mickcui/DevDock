@@ -9,25 +9,27 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     process::Command,
-    sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme, PixelsExt, Root, Selectable, StyledExt, Theme, ThemeMode,
+    ActiveTheme, Disableable, PixelsExt, Root, Selectable, StyledExt, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
-    scroll::{ScrollableElement, Scrollbar, ScrollbarShow},
+    scroll::{Scrollbar, ScrollbarShow},
     select::{Select, SelectState},
     v_flex,
 };
 use serde::Deserialize;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const TABLE_HEADER_HEIGHT: Pixels = px(38.);
+const TABLE_SCROLLBAR_WIDTH: Pixels = px(16.);
+const CONTAINER_CHECK_WIDTH: Pixels = px(30.);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -36,18 +38,28 @@ enum Page {
     Settings,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct ImageRow {
     repository: String,
     tag: String,
+    #[serde(rename = "ID")]
     id: String,
+    #[serde(rename = "CreatedSince")]
     created_at: String,
     size: String,
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum WslcImage {
+    Formatted(ImageRow),
+    Raw(RawImage),
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct WslcImage {
+struct RawImage {
     repository: String,
     tag: String,
     id: String,
@@ -55,8 +67,10 @@ struct WslcImage {
     size: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct ContainerRow {
+    #[serde(rename = "ID")]
     id: String,
     names: String,
     image: String,
@@ -75,8 +89,15 @@ struct WslcPort {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum WslcContainer {
+    Formatted(ContainerRow),
+    Raw(RawContainer),
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct WslcContainer {
+struct RawContainer {
     id: String,
     name: String,
     image: String,
@@ -89,7 +110,10 @@ struct WslcContainer {
 enum Message {
     Images(Result<Vec<ImageRow>, String>),
     Containers(Result<Vec<ContainerRow>, String>),
-    Operation(Result<String, String>),
+    Operation {
+        action: &'static str,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,9 +156,10 @@ struct DevDock {
     page: Page,
     wslc_version: Option<String>,
     images: Vec<ImageRow>,
+    filtered_image_indices: Vec<usize>,
     containers: Vec<ContainerRow>,
     selected_images: HashSet<String>,
-    selected_container: Option<String>,
+    selected_containers: HashSet<String>,
     images_loading: bool,
     containers_loading: bool,
     operation_running: bool,
@@ -145,9 +170,12 @@ struct DevDock {
     image_column_widths: [f32; 6],
     image_column_resize: Option<ImageColumnResize>,
     image_horizontal_scroll: ScrollHandle,
+    image_vertical_scroll: UniformListScrollHandle,
     container_column_widths: [f32; 5],
     container_column_resize: Option<ContainerColumnResize>,
     container_horizontal_scroll: ScrollHandle,
+    container_vertical_scroll: UniformListScrollHandle,
+    filtered_container_indices: Vec<usize>,
     image_name_query: Entity<InputState>,
     image_id_query: Entity<InputState>,
     container_name_query: Entity<InputState>,
@@ -157,8 +185,7 @@ struct DevDock {
     create_image_options: Vec<String>,
     create_name: Entity<InputState>,
     create_ports: Entity<InputState>,
-    tx: Sender<Message>,
-    rx: Receiver<Message>,
+    tx: async_channel::Sender<Message>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,21 +211,34 @@ impl DevDock {
         let _subscriptions = inputs
             .into_iter()
             .map(|state| {
-                cx.subscribe_in(state, window, |_, _, event: &InputEvent, _, cx| {
+                let image_filter = state == &image_name_query || state == &image_id_query;
+                let container_filter =
+                    state == &container_name_query || state == &container_image_query;
+                cx.subscribe_in(state, window, move |this, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
+                        if image_filter {
+                            this.update_image_filter(cx);
+                            this.image_vertical_scroll
+                                .scroll_to_item_strict(0, ScrollStrategy::Top);
+                        } else if container_filter {
+                            this.update_container_filter(cx);
+                            this.container_vertical_scroll
+                                .scroll_to_item_strict(0, ScrollStrategy::Top);
+                        }
                         cx.notify();
                     }
                 })
             })
             .collect();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         let mut app = Self {
             page: Page::Images,
             wslc_version: get_wslc_version(),
             images: Vec::new(),
+            filtered_image_indices: Vec::new(),
             containers: Vec::new(),
             selected_images: HashSet::new(),
-            selected_container: None,
+            selected_containers: HashSet::new(),
             images_loading: false,
             containers_loading: false,
             operation_running: false,
@@ -209,9 +249,12 @@ impl DevDock {
             image_column_widths: [30., 240., 90., 100., 130., 280.],
             image_column_resize: None,
             image_horizontal_scroll: ScrollHandle::default(),
+            image_vertical_scroll: UniformListScrollHandle::new(),
             container_column_widths: [190., 160., 210., 230., 280.],
             container_column_resize: None,
             container_horizontal_scroll: ScrollHandle::default(),
+            container_vertical_scroll: UniformListScrollHandle::new(),
+            filtered_container_indices: Vec::new(),
             image_name_query,
             image_id_query,
             container_name_query,
@@ -222,7 +265,6 @@ impl DevDock {
             create_name,
             create_ports,
             tx,
-            rx,
             _subscriptions,
         };
         if app.wslc_version.is_some() {
@@ -231,12 +273,14 @@ impl DevDock {
         } else {
             app.set_error("未检测到 WSLC，请先安装或更新 Microsoft WSL");
         }
-        cx.spawn(async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_millis(80)).await;
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(message) = rx.recv().await {
                 if this
-                    .update(cx, |this, cx| {
-                        this.receive_messages();
+                    .update_in(cx, |this, window, cx| {
+                        this.receive_message(message, window, cx);
+                        while let Ok(message) = rx.try_recv() {
+                            this.receive_message(message, window, cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -250,12 +294,12 @@ impl DevDock {
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
-        self.status = message.into();
+        self.status = status_line(&message.into()).to_owned();
         self.status_error = false;
     }
 
     fn set_error(&mut self, message: impl Into<String>) {
-        self.status = message.into();
+        self.status = status_line(&message.into()).to_owned();
         self.status_error = true;
     }
 
@@ -268,7 +312,7 @@ impl DevDock {
         thread::spawn(move || {
             let result = wslc_json::<WslcImage>(&["images", "--no-trunc", "--format", "json"])
                 .map(|rows| rows.into_iter().map(ImageRow::from).collect());
-            let _ = tx.send(Message::Images(result));
+            let _ = tx.try_send(Message::Images(result));
         });
     }
 
@@ -282,57 +326,60 @@ impl DevDock {
             let result =
                 wslc_json::<WslcContainer>(&["ls", "--all", "--no-trunc", "--format", "json"])
                     .map(|rows| rows.into_iter().map(ContainerRow::from).collect());
-            let _ = tx.send(Message::Containers(result));
+            let _ = tx.try_send(Message::Containers(result));
         });
     }
 
-    fn run_operation(&mut self, args: Vec<String>) {
+    fn run_operation(&mut self, action: &'static str, args: Vec<String>) {
         if self.operation_running {
             return;
         }
         self.operation_running = true;
         self.dialog = None;
-        self.set_status(format!("正在执行 wslc {}", args.join(" ")));
+        self.set_status(format!("正在{action}…"));
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(Message::Operation(run_wslc_args(args)));
+            let result = run_wslc_args(args).map(|_| ());
+            let _ = tx.try_send(Message::Operation { action, result });
         });
     }
 
-    fn receive_messages(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
-            match message {
-                Message::Images(result) => {
-                    self.images_loading = false;
-                    match result {
-                        Ok(images) => {
-                            self.images = images;
-                            self.selected_images
-                                .retain(|key| self.images.iter().any(|image| image.key() == *key));
-                        }
-                        Err(error) => self.set_error(error),
+    fn receive_message(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            Message::Images(result) => {
+                self.images_loading = false;
+                match result {
+                    Ok(images) => {
+                        self.images = images;
+                        self.update_image_filter(cx);
+                        self.sync_create_image_options(window, cx);
+                        self.selected_images
+                            .retain(|key| self.images.iter().any(|image| image.key() == *key));
                     }
+                    Err(error) => self.set_error(error),
                 }
-                Message::Containers(result) => {
-                    self.containers_loading = false;
-                    match result {
-                        Ok(containers) => self.containers = containers,
-                        Err(error) => self.set_error(error),
+            }
+            Message::Containers(result) => {
+                self.containers_loading = false;
+                match result {
+                    Ok(containers) => {
+                        let ids: HashSet<_> = containers.iter().map(|c| c.id.as_str()).collect();
+                        self.selected_containers
+                            .retain(|id| ids.contains(id.as_str()));
+                        self.containers = containers;
+                        self.update_container_filter(cx);
                     }
+                    Err(error) => self.set_error(error),
                 }
-                Message::Operation(result) => {
-                    self.operation_running = false;
-                    match result {
-                        Ok(output) => self.set_status(if output.is_empty() {
-                            "操作完成".to_owned()
-                        } else {
-                            output
-                        }),
-                        Err(error) => self.set_error(error),
-                    }
-                    self.refresh_images();
-                    self.refresh_containers();
+            }
+            Message::Operation { action, result } => {
+                self.operation_running = false;
+                match result {
+                    Ok(()) => self.set_status(format!("{action}完成")),
+                    Err(error) => self.set_error(format!("{action}失败：{}", status_line(&error))),
                 }
+                self.refresh_images();
+                self.refresh_containers();
             }
         }
     }
@@ -402,9 +449,10 @@ impl DevDock {
         let image = self.pull_image.read(cx).value().trim().to_owned();
         if image.is_empty() {
             self.set_error("请输入镜像名称");
+            cx.notify();
             return;
         }
-        self.run_operation(vec!["pull".to_owned(), image]);
+        self.run_operation("拉取镜像", vec!["pull".to_owned(), image]);
         cx.notify();
     }
 
@@ -417,13 +465,14 @@ impl DevDock {
             .unwrap_or_default();
         if image.is_empty() {
             self.set_error("请输入镜像名称");
+            cx.notify();
             return;
         }
         let mut args = vec!["run".to_owned(), "--detach".to_owned()];
         push_option(&mut args, "--name", &self.create_name.read(cx).value());
         push_option(&mut args, "--publish", &self.create_ports.read(cx).value());
         args.push(image);
-        self.run_operation(args);
+        self.run_operation("创建容器", args);
         cx.notify();
     }
 
@@ -440,27 +489,35 @@ impl DevDock {
         let mut args = vec!["image".to_owned(), "rm".to_owned()];
         args.extend(targets);
         self.selected_images.clear();
-        self.run_operation(args);
+        self.run_operation("删除镜像", args);
         cx.notify();
     }
 
     fn confirm_delete_container(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_container.clone() {
-            self.run_operation(vec!["remove".to_owned(), "--force".to_owned(), id]);
-            cx.notify();
+        if self.selected_containers.is_empty() {
+            return;
         }
+        let mut args = vec!["remove".to_owned(), "--force".to_owned()];
+        args.extend(
+            self.containers
+                .iter()
+                .filter(|c| self.selected_containers.contains(&c.id))
+                .map(|c| c.id.clone()),
+        );
+        self.run_operation("删除容器", args);
+        cx.notify();
     }
 
     fn operate_container(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(container) = self.selected_container().cloned() else {
             return;
         };
-        let command = if container.state.eq_ignore_ascii_case("running") {
-            "stop"
+        let (command, action) = if container.state.eq_ignore_ascii_case("running") {
+            ("stop", "停止容器")
         } else {
-            "start"
+            ("start", "启动容器")
         };
-        self.run_operation(vec![command.to_owned(), container.id]);
+        self.run_operation(action, vec![command.to_owned(), container.id]);
         cx.notify();
     }
 
@@ -486,9 +543,12 @@ impl DevDock {
     }
 
     fn selected_container(&self) -> Option<&ContainerRow> {
-        self.selected_container
-            .as_ref()
-            .and_then(|id| self.containers.iter().find(|container| &container.id == id))
+        if self.selected_containers.len() != 1 {
+            return None;
+        }
+        self.containers
+            .iter()
+            .find(|c| self.selected_containers.contains(&c.id))
     }
 
     fn copy_id_button(&self, element_id: String, value: String, cx: &mut Context<Self>) -> Button {
@@ -701,14 +761,17 @@ impl DevDock {
         }
     }
 
-    fn image_table_header(&self, visible_keys: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
-        let all_selected = !visible_keys.is_empty()
-            && visible_keys
+    fn image_table_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let all_selected = !self.filtered_image_indices.is_empty()
+            && self.selected_images.len() >= self.filtered_image_indices.len()
+            && self
+                .filtered_image_indices
                 .iter()
-                .all(|key| self.selected_images.contains(key));
+                .all(|&ix| self.selected_images.contains(&self.images[ix].key()));
         let labels = ["镜像名称", "标签", "大小", "创建时间", "镜像 ID"];
         h_flex()
-            .min_h(px(38.))
+            .h(TABLE_HEADER_HEIGHT)
+            .flex_shrink_0()
             .px_3()
             .gap_3()
             .bg(cx.theme().muted)
@@ -723,11 +786,13 @@ impl DevDock {
                         Checkbox::new("select-all-images")
                             .checked(all_selected)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                if *checked {
-                                    this.selected_images.extend(visible_keys.iter().cloned());
-                                } else {
-                                    this.selected_images
-                                        .retain(|key| !visible_keys.contains(key));
+                                for &ix in &this.filtered_image_indices {
+                                    let key = this.images[ix].key();
+                                    if *checked {
+                                        this.selected_images.insert(key);
+                                    } else {
+                                        this.selected_images.remove(&key);
+                                    }
                                 }
                                 cx.notify();
                             })),
@@ -778,12 +843,39 @@ impl DevDock {
 
     fn container_table_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let labels = ["容器名称", "状态", "镜像名称", "端口", "容器 ID"];
+        let all_selected = !self.filtered_container_indices.is_empty()
+            && self
+                .filtered_container_indices
+                .iter()
+                .all(|&ix| self.selected_containers.contains(&self.containers[ix].id));
         h_flex()
-            .min_h(px(38.))
+            .h(TABLE_HEADER_HEIGHT)
+            .flex_shrink_0()
             .px_3()
             .gap_3()
             .bg(cx.theme().muted)
             .font_semibold()
+            .child(
+                h_flex()
+                    .w(CONTAINER_CHECK_WIDTH)
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(
+                        Checkbox::new("select-all-containers")
+                            .checked(all_selected)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                for &ix in &this.filtered_container_indices {
+                                    let id = &this.containers[ix].id;
+                                    if *checked {
+                                        this.selected_containers.insert(id.clone());
+                                    } else {
+                                        this.selected_containers.remove(id);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
             .children(labels.into_iter().enumerate().map(|(index, label)| {
                 let width = self.container_column_widths[index];
                 h_flex()
@@ -797,20 +889,22 @@ impl DevDock {
             .into_any_element()
     }
 
-    fn image_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn update_image_filter(&mut self, cx: &Context<Self>) {
         let name = self.image_name_query.read(cx).value().to_lowercase();
         let id = self.image_id_query.read(cx).value().to_lowercase();
-        let rows: Vec<_> = self
+        self.filtered_image_indices = self
             .images
             .iter()
-            .filter(|image| {
-                image.repository.to_lowercase().contains(&name)
-                    && image.id.to_lowercase().contains(&id)
+            .enumerate()
+            .filter_map(|(ix, image)| {
+                ((name.is_empty() || image.repository.to_lowercase().contains(&name))
+                    && (id.is_empty() || image.id.to_lowercase().contains(&id)))
+                .then_some(ix)
             })
             .collect();
-        let visible_keys = rows.iter().map(|image| image.key()).collect();
-        let widths = self.image_column_widths;
-        let table_width = widths.iter().sum::<f32>() + 84.;
+    }
+
+    fn image_page(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .size_full()
             .gap_4()
@@ -850,130 +944,214 @@ impl DevDock {
                             .on_click(cx.listener(Self::open_pull)),
                     ),
             )
+            .child(self.image_table(cx))
+            .into_any_element()
+    }
+
+    fn image_table(&self, cx: &mut Context<Self>) -> AnyElement {
+        let table_width = self.image_column_widths.iter().sum::<f32>() + 84.;
+        let rows = uniform_list(
+            "image-table-vertical-scroll",
+            self.filtered_image_indices.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|ix| {
+                        let image = &this.images[this.filtered_image_indices[ix]];
+                        this.image_table_row(image, cx)
+                    })
+                    .collect()
+            }),
+        );
+        Self::scrollable_table(
+            "image-table",
+            table_width,
+            self.image_table_header(cx),
+            rows,
+            &self.image_horizontal_scroll,
+            &self.image_vertical_scroll,
+        )
+    }
+
+    fn scrollable_table(
+        id: &'static str,
+        table_width: f32,
+        header: AnyElement,
+        rows: UniformList,
+        horizontal: &ScrollHandle,
+        vertical: &UniformListScrollHandle,
+    ) -> AnyElement {
+        let single_axis = StyleRefinement {
+            restrict_scroll_to_axis: Some(true),
+            ..Default::default()
+        };
+        let rows = rows
+            .size_full()
+            .track_scroll(vertical.clone())
+            .refine_style(&single_axis);
+        let viewport = div()
+            .id(id)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .track_scroll(horizontal)
+            .overflow_x_scroll()
+            .refine_style(&single_axis)
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                v_flex()
+                    .h_full()
+                    .w(px(table_width))
+                    .flex_shrink_0()
+                    .child(header)
+                    .child(div().relative().flex_1().min_h_0().child(rows)),
+            );
+
+        // Both tracks belong to the viewport, not to the horizontally scrolling columns.
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                v_flex().flex_1().min_w_0().child(viewport).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(TABLE_SCROLLBAR_WIDTH)
+                        .flex_shrink_0()
+                        .child(
+                            Scrollbar::horizontal(horizontal)
+                                .id((id, 0usize))
+                                .scrollbar_show(ScrollbarShow::Always),
+                        ),
+                ),
+            )
+            .child(
+                v_flex()
+                    .w(TABLE_SCROLLBAR_WIDTH)
+                    .flex_shrink_0()
+                    .pt(TABLE_HEADER_HEIGHT)
+                    .pb(TABLE_SCROLLBAR_WIDTH)
                     .child(
-                        div()
-                            .id("image-table-horizontal-scroll")
-                            .size_full()
-                            .track_scroll(&self.image_horizontal_scroll)
-                            .overflow_x_scroll()
-                            .child(
-                                v_flex()
-                                    .h_full()
-                                    .w(px(table_width))
-                                    .flex_shrink_0()
-                                    .child(self.image_table_header(visible_keys, cx))
-                                    .child(v_flex().flex_1().overflow_y_scrollbar().children(
-                                        rows.into_iter().map(|image| {
-                                            let key = image.key();
-                                            let checkbox_key = key.clone();
-                                            let selected = self.selected_images.contains(&key);
-                                            let full_id = image.id.clone();
-                                            let display_id = abbreviated_id(&full_id);
-                                            let menu_image_name =
-                                                format!("{}:{}", image.repository, image.tag);
-                                            let menu_image_id = full_id.clone();
-                                            h_flex()
-                                        .id(SharedString::from(key.clone()))
-                                        .min_h(px(42.))
-                                        .px_3()
-                                        .gap_3()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .when(selected, |row| row.bg(cx.theme().accent))
-                                        .hover(|row| row.bg(cx.theme().accent.opacity(0.55)))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, event: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.context_menu =
-                                                        Some(ListContextMenu::Image {
-                                                            position: event.position,
-                                                            name: menu_image_name.clone(),
-                                                            id: menu_image_id.clone(),
-                                                        });
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w(px(widths[0]))
-                                                .h_full()
-                                                .flex_shrink_0()
-                                                .justify_center()
-                                                .child(
-                                                    Checkbox::new(SharedString::from(format!(
-                                                        "select-image-{checkbox_key}"
-                                                    )))
-                                                    .checked(selected)
-                                                    .on_click(cx.listener(
-                                                        move |this, checked: &bool, _, cx| {
-                                                            if *checked {
-                                                                this.selected_images
-                                                                    .insert(checkbox_key.clone());
-                                                            } else {
-                                                                this.selected_images
-                                                                    .remove(&checkbox_key);
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                                ),
-                                        )
-                                        .child(cell(&image.repository, widths[1]))
-                                        .child(cell(&image.tag, widths[2]))
-                                        .child(cell(&image.size, widths[3]))
-                                        .child(cell(&image.created_at, widths[4]))
-                                        .child(
-                                            h_flex()
-                                                .w(px(widths[5]))
-                                                .flex_shrink_0()
-                                                .min_w_0()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .text_sm()
-                                                        .font_family("monospace")
-                                                        .child(display_id),
-                                                )
-                                                .child(self.copy_id_button(
-                                                    format!("copy-image-id-{full_id}"),
-                                                    full_id,
-                                                    cx,
-                                                )),
-                                        )
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        Scrollbar::horizontal(&self.image_horizontal_scroll)
-                            .scroll_size(size(px(table_width), px(0.)))
-                            .scrollbar_show(ScrollbarShow::Always),
+                        div().relative().w_full().flex_1().min_h_0().child(
+                            Scrollbar::vertical(vertical)
+                                .id((id, 1usize))
+                                .scrollbar_show(ScrollbarShow::Always),
+                        ),
                     ),
             )
             .into_any_element()
     }
 
-    fn container_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn image_table_row(&self, image: &ImageRow, cx: &mut Context<Self>) -> AnyElement {
+        let widths = self.image_column_widths;
+        let key = image.key();
+        let checkbox_key = key.clone();
+        let selected = self.selected_images.contains(&key);
+        let full_id = image.id.clone();
+        let display_id = abbreviated_id(&full_id);
+        let menu_image_name = format!("{}:{}", image.repository, image.tag);
+        let menu_image_id = full_id.clone();
+        h_flex()
+            .id(SharedString::from(key))
+            .w_full()
+            .h(px(42.))
+            .px_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .when(selected, |row| row.bg(cx.theme().accent))
+            .hover(|row| row.bg(cx.theme().accent.opacity(0.55)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = Some(ListContextMenu::Image {
+                        position: event.position,
+                        name: menu_image_name.clone(),
+                        id: menu_image_id.clone(),
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                h_flex()
+                    .w(px(widths[0]))
+                    .h_full()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(
+                        Checkbox::new(SharedString::from(format!("select-image-{checkbox_key}")))
+                            .checked(selected)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if *checked {
+                                    this.selected_images.insert(checkbox_key.clone());
+                                } else {
+                                    this.selected_images.remove(&checkbox_key);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(cell(&image.repository, widths[1]))
+            .child(cell(&image.tag, widths[2]))
+            .child(cell(&image.size, widths[3]))
+            .child(cell(&image.created_at, widths[4]))
+            .child(
+                h_flex()
+                    .w(px(widths[5]))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .font_family("monospace")
+                            .child(display_id),
+                    )
+                    .child(self.copy_id_button(format!("copy-image-id-{full_id}"), full_id, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn update_container_filter(&mut self, cx: &Context<Self>) {
         let name = self.container_name_query.read(cx).value().to_lowercase();
-        let image_query = self.container_image_query.read(cx).value().to_lowercase();
-        let rows = self.containers.iter().filter(|container| {
-            container.names.to_lowercase().contains(&name)
-                && container.image.to_lowercase().contains(&image_query)
-        });
+        let image = self.container_image_query.read(cx).value().to_lowercase();
+        self.filtered_container_indices = self
+            .containers
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, c)| {
+                ((name.is_empty() || c.names.to_lowercase().contains(&name))
+                    && (image.is_empty() || c.image.to_lowercase().contains(&image)))
+                .then_some(ix)
+            })
+            .collect();
+    }
+
+    fn container_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let running = self
             .selected_container()
             .is_some_and(|container| container.state.eq_ignore_ascii_case("running"));
-        let widths = self.container_column_widths;
-        let table_width = widths.iter().sum::<f32>() + 72.;
+        let count = self.selected_containers.len();
+        let rows = uniform_list(
+            "container-table-vertical-scroll",
+            self.filtered_container_indices.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|ix| {
+                        this.container_table_row(
+                            &this.containers[this.filtered_container_indices[ix]],
+                            cx,
+                        )
+                    })
+                    .collect()
+            }),
+        );
+        let table_width =
+            self.container_column_widths.iter().sum::<f32>() + CONTAINER_CHECK_WIDTH.as_f32() + 84.;
         v_flex()
             .size_full()
             .gap_4()
@@ -998,9 +1176,10 @@ impl DevDock {
                     )
                     .child(
                         Button::new("delete-container")
-                            .label("删除")
+                            .label(format!("删除 ({count})"))
+                            .disabled(count == 0 || self.operation_running)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.selected_container.is_some() {
+                                if !this.selected_containers.is_empty() {
                                     this.dialog = Some(Dialog::DeleteContainer);
                                     cx.notify();
                                 }
@@ -1009,11 +1188,13 @@ impl DevDock {
                     .child(
                         Button::new("shell")
                             .label("Shell")
+                            .disabled(!running)
                             .on_click(cx.listener(Self::open_shell)),
                     )
                     .child(
                         Button::new("container-operation")
                             .label(if running { "停止" } else { "启动" })
+                            .disabled(count != 1 || self.operation_running)
                             .on_click(cx.listener(Self::operate_container)),
                     )
                     .child(
@@ -1023,94 +1204,92 @@ impl DevDock {
                             .on_click(cx.listener(Self::open_create)),
                     ),
             )
+            .child(Self::scrollable_table(
+                "container-table",
+                table_width,
+                self.container_table_header(cx),
+                rows,
+                &self.container_horizontal_scroll,
+                &self.container_vertical_scroll,
+            ))
+            .into_any_element()
+    }
+
+    fn container_table_row(&self, container: &ContainerRow, cx: &mut Context<Self>) -> AnyElement {
+        let widths = self.container_column_widths;
+        let id = container.id.clone();
+        let checkbox_id = id.clone();
+        let selection_id = id.clone();
+        let display_id = abbreviated_id(&id);
+        let menu_container_name = container.names.clone();
+        let menu_container_id = id.clone();
+        let selected = self.selected_containers.contains(&id);
+        h_flex()
+            .id(SharedString::from(id.clone()))
+            .w_full()
+            .h(px(42.))
+            .px_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .when(selected, |row| row.bg(cx.theme().accent))
+            .hover(|row| row.bg(cx.theme().accent.opacity(0.55)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_containers.clear();
+                this.selected_containers.insert(selection_id.clone());
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = Some(ListContextMenu::Container {
+                        position: event.position,
+                        name: menu_container_name.clone(),
+                        id: menu_container_id.clone(),
+                    });
+                    cx.notify();
+                }),
+            )
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                h_flex()
+                    .w(CONTAINER_CHECK_WIDTH)
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(
+                        Checkbox::new("container-selected")
+                            .checked(selected)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                cx.stop_propagation();
+                                if *checked {
+                                    this.selected_containers.insert(checkbox_id.clone());
+                                } else {
+                                    this.selected_containers.remove(&checkbox_id);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(cell(&container.names, widths[0]))
+            .child(cell(&container.status, widths[1]))
+            .child(cell(&container.image, widths[2]))
+            .child(cell(&container.ports, widths[3]))
+            .child(
+                h_flex()
+                    .w(px(widths[4]))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .gap_2()
                     .child(
                         div()
-                            .id("container-table-horizontal-scroll")
-                            .size_full()
-                            .track_scroll(&self.container_horizontal_scroll)
-                            .overflow_x_scroll()
-                            .child(
-                                v_flex()
-                                    .h_full()
-                                    .w(px(table_width))
-                                    .flex_shrink_0()
-                                    .child(self.container_table_header(cx))
-                                    .child(v_flex().flex_1().overflow_y_scrollbar().children(
-                                        rows.map(|container| {
-                                            let id = container.id.clone();
-                                            let selection_id = id.clone();
-                                            let display_id = abbreviated_id(&id);
-                                            let menu_container_name = container.names.clone();
-                                            let menu_container_id = id.clone();
-                                            let selected =
-                                                self.selected_container.as_ref() == Some(&id);
-                                            h_flex()
-                                        .id(SharedString::from(id.clone()))
-                                        .min_h(px(42.))
-                                        .px_3()
-                                        .gap_3()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .when(selected, |row| row.bg(cx.theme().accent))
-                                        .hover(|row| row.bg(cx.theme().accent.opacity(0.55)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_container = Some(selection_id.clone());
-                                            cx.notify();
-                                        }))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, event: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.context_menu =
-                                                        Some(ListContextMenu::Container {
-                                                            position: event.position,
-                                                            name: menu_container_name.clone(),
-                                                            id: menu_container_id.clone(),
-                                                        });
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        )
-                                        .child(cell(&container.names, widths[0]))
-                                        .child(cell(&container.status, widths[1]))
-                                        .child(cell(&container.image, widths[2]))
-                                        .child(cell(&container.ports, widths[3]))
-                                        .child(
-                                            h_flex()
-                                                .w(px(widths[4]))
-                                                .flex_shrink_0()
-                                                .min_w_0()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .font_family("monospace")
-                                                        .child(display_id),
-                                                )
-                                                .child(self.copy_id_button(
-                                                    format!("copy-container-id-{id}"),
-                                                    id,
-                                                    cx,
-                                                )),
-                                        )
-                                        }),
-                                    )),
-                            ),
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .font_family("monospace")
+                            .child(display_id),
                     )
-                    .child(
-                        Scrollbar::horizontal(&self.container_horizontal_scroll)
-                            .scroll_size(size(px(table_width), px(0.)))
-                            .scrollbar_show(ScrollbarShow::Always),
-                    ),
+                    .child(self.copy_id_button(format!("copy-container-id-{id}"), id, cx)),
             )
             .into_any_element()
     }
@@ -1223,7 +1402,7 @@ impl DevDock {
             Dialog::DeleteContainer => (
                 "确认删除容器",
                 div()
-                    .child("容器及其中未持久化的数据将被删除。")
+                    .child(format!("将强制删除全部 {} 个已选容器（包括被筛选隐藏的选项）。容器中未持久化的数据将丢失。", self.selected_containers.len()))
                     .into_any_element(),
                 Button::new("confirm-delete-container")
                     .label("确认删除")
@@ -1318,7 +1497,6 @@ impl DevDock {
 
 impl Render for DevDock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_create_image_options(window, cx);
         v_flex()
             .id("app-root")
             .relative()
@@ -1348,7 +1526,10 @@ impl Render for DevDock {
                         }))
                         .child(
                             div()
-                                .min_h(px(32.))
+                                .h(px(32.))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .px_4()
                                 .flex()
                                 .items_center()
@@ -1360,7 +1541,13 @@ impl Render for DevDock {
                                 } else {
                                     cx.theme().muted_foreground
                                 })
-                                .child(self.status.clone()),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(self.status.clone()),
+                                ),
                         ),
                 ),
             )
@@ -1441,6 +1628,14 @@ fn cell(value: impl Into<SharedString>, width: f32) -> Div {
         .child(value.into())
 }
 
+fn status_line(message: &str) -> &str {
+    message
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
 fn abbreviated_id(id: &str) -> String {
     let id = id.strip_prefix("sha256:").unwrap_or(id);
     if id.chars().count() > 12 {
@@ -1466,18 +1661,30 @@ impl ImageRow {
 
 impl From<WslcImage> for ImageRow {
     fn from(image: WslcImage) -> Self {
-        Self {
-            repository: image.repository,
-            tag: image.tag,
-            id: image.id,
-            created_at: relative_time(image.created),
-            size: human_size(image.size),
+        match image {
+            WslcImage::Formatted(row) => row,
+            WslcImage::Raw(image) => Self {
+                repository: image.repository,
+                tag: image.tag,
+                id: image.id,
+                created_at: relative_time(image.created),
+                size: human_size(image.size),
+            },
         }
     }
 }
 
 impl From<WslcContainer> for ContainerRow {
     fn from(container: WslcContainer) -> Self {
+        let container = match container {
+            WslcContainer::Formatted(mut row) => {
+                if row.ports.is_empty() {
+                    row.ports = "-".to_owned();
+                }
+                return row;
+            }
+            WslcContainer::Raw(container) => container,
+        };
         let state = match container.state {
             1 => "created",
             2 => "running",
@@ -1530,8 +1737,20 @@ fn format_ports(ports: &[WslcPort]) -> String {
 }
 
 fn wslc_json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Result<Vec<T>, String> {
-    serde_json::from_str(&run_wslc_args(args)?)
-        .map_err(|error| format!("无法解析 WSLC 返回数据：{error}"))
+    let output = run_wslc_args(args)?;
+    parse_wslc_rows(&output)
+        .map_err(|error| format!("无法解析 wslc {} 返回的数据：{error}", args.join(" ")))
+}
+
+fn parse_wslc_rows<'de, T: Deserialize<'de>>(output: &'de str) -> serde_json::Result<Vec<T>> {
+    if output.trim_start().starts_with('[') {
+        serde_json::from_str(output)
+    } else {
+        // WSLC 3.0.5 writes one formatted object per record, and nothing for an empty list.
+        serde_json::Deserializer::from_str(output)
+            .into_iter::<T>()
+            .collect()
+    }
 }
 
 fn run_wslc_args<I, S>(args: I) -> Result<String, String>
@@ -1618,6 +1837,9 @@ fn human_size(bytes: u64) -> String {
         format!("{size:.2} {}", UNITS[unit])
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn main() {
     Application::new().run(|cx: &mut App| {

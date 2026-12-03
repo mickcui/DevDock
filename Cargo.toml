@@ -1,9 +1,10 @@
 [package]
 name = "DevDock"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 
 [dependencies]
+async-channel = "2"
 gpui = "0.2.2"
 gpui-component = "0.5.1"
 semver = "1.0"
